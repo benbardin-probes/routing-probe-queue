@@ -57,15 +57,64 @@ env:
   CHECK_NAME: routing (main)
 
 jobs:
-  # Probe only: stands in for Atlas's model and post jobs, approving every head.
-  route:
+  # Probe only: stands in for Atlas's model job with a canned verdict. A title
+  # containing "peer" gets peer review required; any other gets self review.
+  model:
     if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      verdict: ${{ steps.keep.outputs.verdict }}
+    steps:
+      - id: keep
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          set -euo pipefail
+          if [[ "$TITLE" == *peer* ]]; then
+            v='{"outcome":"peer review required","summary":"Probe: the change alters what @benbardin relies on.","parts":[{"component":"probe","relied_on":"yes","alters":"yes","alteration":"probe"}],"incomplete":null}'
+          else
+            v='{"outcome":"self review permitted","summary":"Probe: only the authors rely on this, so @benbardin may review it himself.","parts":[{"component":"probe","relied_on":"no","alters":"yes","alteration":"probe"}],"incomplete":null}'
+          fi
+          echo "verdict=$(printf '%s' "$v" | base64 -w0)" >>"$GITHUB_OUTPUT"
+
+  # Atlas's post job, word for word except the secret's name.
+  post:
+    needs: model
+    if: ${{ !cancelled() && github.event_name == 'pull_request_target' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     environment:
       name: review-routing
       deployment: false
+    permissions:
+      contents: read
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
-      - id: app
+      - name: Check out the routing check from the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: |
+            .github/review-routing/decide.sh
+            .github/review-routing/post.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Decide
+        id: decide
+        env:
+          VERDICT_B64: ${{ needs.model.outputs.verdict }}
+        run: |
+          set -euo pipefail
+          export VERDICT_FILE="$RUNNER_TEMP/verdict.json" SUMMARY_FILE="$RUNNER_TEMP/summary.md" \
+                 COMMENT_FILE="$RUNNER_TEMP/comment.md"
+          printf '%s' "$VERDICT_B64" | base64 -d >"$VERDICT_FILE" 2>/dev/null || : >"$VERDICT_FILE"
+          bash .github/review-routing/decide.sh
+
+      - name: Get a token for the routing App
+        id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ env.APP_CLIENT_ID }}
@@ -73,16 +122,17 @@ jobs:
           permission-checks: write
           permission-contents: write
           permission-pull-requests: write
-      - env:
+
+      - name: Post the verdict
+        env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
           PR: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          gh api -X POST "repos/$GITHUB_REPOSITORY/check-runs" -f name="$CHECK_NAME" -f head_sha="$HEAD_SHA" \
-            -f status=completed -f conclusion=success -f 'output[title]=Self review permitted' -f 'output[summary]=Probe.' >/dev/null
-          gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" -f commit_id="$HEAD_SHA" -f event=APPROVE \
-            -f body='Administrative approval (probe).' >/dev/null
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          APPROVE: ${{ steps.decide.outputs.approve }}
+          SUMMARY_FILE: ${{ runner.temp }}/summary.md
+          COMMENT_FILE: ${{ runner.temp }}/comment.md
+        run: bash .github/review-routing/post.sh
 
   # Needs the key, so the environment also admits the merge queue's branches,
   # gh-readonly-queue/main/*. That lets the code of every queued pull request,

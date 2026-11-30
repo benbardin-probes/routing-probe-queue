@@ -1,21 +1,63 @@
-# Stands in for Atlas's review-routing.yaml, without the model. On a pull
-# request's head, the App posts "routing (main)" and approves. On a merge group,
-# it recuses: it posts "routing (main)" as not applicable on the group's commit.
-# Repo variables: SLEEP (seconds before recusing), RECUSE=off (skip it).
-name: gate
+# The routing check in CONTRIBUTING.md. On each new head of a pull request to
+# main, it judges the head and, as the routing App, posts the check run that the
+# ruleset in .github/rulesets/ requires.
+#
+#   model  Copilot CLI reads a prepared workspace and writes a verdict. It has no
+#          shell, no key, and a token that can read the code and make Copilot
+#          requests.
+#   post   Validates the verdict with decide.sh, then mints the App's token and
+#          runs post.sh, which dismisses the App's earlier approval, posts the
+#          check run and, on self review, approves.
+#
+# On a merge group, only the recuse job runs. The ruleset requires the check on
+# the merge group's commit too, so the App posts it there without judging:
+# every pull request in the group was routed on its own head, and GitHub
+# refuses pushes to a queued pull request's branch.
+#
+# .github/review-routing/README.md says how it works, and
+# docs/decision-logs/2026-11-25-a-github-app-enforces-review-routing.md says why.
+name: review-routing
+run-name: >-
+  ${{ github.event_name == 'merge_group'
+      && format('Recuse on merge group {0}', github.event.merge_group.head_ref)
+      || format('Route pull request #{0} ({1})', github.event.pull_request.number, github.event.action) }}
+
 on:
+  # pull_request_target runs this file from main, whatever a pull request
+  # changes. On it, branches filters on the base: the check's name and the
+  # policy both come from main.
   pull_request_target:
     branches: [main]
+    # Title and description edits don't reroute, since they're the authors'
+    # claims, and neither does a base change, so a pull request retargeted to
+    # main needs a push or a reopen to get its check.
     types: [opened, synchronize, reopened, ready_for_review]
+  # This runs the merge group's own copy of this file, which includes the
+  # changes of the pull requests in it.
   merge_group:
     types: [checks_requested]
 
 permissions: {}
 
+# One run per pull request at a time: a newer event's run cancels an older one,
+# which then posts nothing. Each merge group runs alone.
+concurrency:
+  group: review-routing-${{ github.event.pull_request.number || github.event.merge_group.head_sha }}
+  cancel-in-progress: true
+
 env:
+  # Changing the model, its effort or the CLI changes what the check decides:
+  # rerun the cases in .github/review-routing/eval/ first.
+  MODEL: claude-opus-5.5
+  EFFORT: high
+  COPILOT_CLI_VERSION: 1.0.114
+  # The routing App, milestone-atlas-classifier-approve. trunk.json requires the
+  # check from its App ID, 5847510, and by this name.
+  APP_CLIENT_ID: Iv23ctjpf9GUAsDR1ATh
   CHECK_NAME: routing (main)
 
 jobs:
+  # Probe only: stands in for Atlas's model and post jobs, approving every head.
   route:
     if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-latest
@@ -26,7 +68,7 @@ jobs:
       - id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          client-id: ${{ vars.APP_CLIENT_ID }}
+          client-id: ${{ env.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_KEY }}
           permission-checks: write
           permission-contents: write
@@ -41,40 +83,40 @@ jobs:
             -f status=completed -f conclusion=success -f 'output[title]=Self review permitted' -f 'output[summary]=Probe.' >/dev/null
           gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/reviews" -f commit_id="$HEAD_SHA" -f event=APPROVE \
             -f body='Administrative approval (probe).' >/dev/null
-          echo "::notice title=route::posted and approved $HEAD_SHA"
 
+  # Needs the key, so the environment also admits the merge queue's branches,
+  # gh-readonly-queue/main/*. That lets the code of every queued pull request,
+  # and of any branch a writer names that way, run with the key: the threat
+  # model accepts it, since nobody does either by accident.
   recuse:
     if: github.event_name == 'merge_group'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     environment:
       name: review-routing
       deployment: false
+    permissions: {}
     steps:
-      - name: Report
-        env:
-          KEY: ${{ secrets.APP_KEY }}
-          PROBE: ${{ secrets.PROBE_SECRET }}
-          GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
-          GROUP_REF: ${{ github.event.merge_group.head_ref }}
-        run: |
-          echo "::notice title=recuse::ref=$GITHUB_REF sha=$GITHUB_SHA workflow_sha=$GITHUB_WORKFLOW_SHA group_head=$GROUP_HEAD group_ref=$GROUP_REF key=$([ -n "$KEY" ] && echo present || echo absent) probe=$([ -n "$PROBE" ] && echo present || echo absent)"
-      - name: Wait
-        if: vars.SLEEP != ''
-        run: sleep "${{ vars.SLEEP }}"
-      - id: app
-        if: vars.RECUSE != 'off'
+      - name: Get a token for the routing App
+        id: app
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          client-id: ${{ vars.APP_CLIENT_ID }}
+          client-id: ${{ env.APP_CLIENT_ID }}
           private-key: ${{ secrets.APP_KEY }}
           permission-checks: write
-      - if: vars.RECUSE != 'off'
+
+      - name: Post the check as not applicable
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
-          GROUP_HEAD: ${{ github.event.merge_group.head_sha }}
+          REPO: ${{ github.repository }}
+          GROUP_SHA: ${{ github.event.merge_group.head_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          gh api -X POST "repos/$GITHUB_REPOSITORY/check-runs" -f name="$CHECK_NAME" -f head_sha="$GROUP_HEAD" \
-            -f status=completed -f conclusion=success -f 'output[title]=Not applicable: merge group' \
-            -f 'output[summary]=Every pull request in a merge group was routed on its own head.' >/dev/null
-          echo "::notice title=recuse::posted on $GROUP_HEAD"
+          jq -n --arg name "$CHECK_NAME" --arg head "$GROUP_SHA" --arg url "$RUN_URL" \
+            '{name: $name, head_sha: $head, status: "completed", conclusion: "success",
+              details_url: $url,
+              output: {title: "Not applicable: merge group",
+                       summary: "Every pull request in this merge group was routed on its own head. The routing check does not judge merge groups."}}' \
+            | gh api -X POST "repos/$REPO/check-runs" --input - >/dev/null
+          echo "Posted \"$CHECK_NAME\" on $GROUP_SHA: not applicable"

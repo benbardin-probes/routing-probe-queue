@@ -1,13 +1,95 @@
-# Stands in for Atlas's ci.yaml: one required check, from GitHub Actions.
+# Runs the CI of every component a pull request changes, and reports one check,
+# ci-passed, that fails unless every job that ran passed. The ruleset in
+# .github/rulesets/trunk.json requires ci-passed on main, on each pull request
+# and again on its merge group, the commit the merge queue builds from main and
+# the pull requests queued ahead of it.
+#
+# Why one workflow: a required check whose workflow a paths filter skipped never
+# reports, and GitHub blocks the merge waiting for it. So the component
+# workflows don't trigger on pull requests themselves. This workflow runs on
+# every pull request, decides from the changed paths which of them to call,
+# and ci-passed treats a call it skipped as passed. A change to this file runs
+# them all.
+#
+# To add a component's CI:
+#   1. Give its workflow a workflow_call trigger, not a pull_request one.
+#   2. Add its paths to the changes job below.
+#   3. Add a job that calls it, and add that job to ci-passed's needs. A call
+#      missing from those needs can fail without blocking the merge.
+#
+# Push triggers stay in the component workflows, with their own paths filters.
+#
+# docs/decision-logs/2026-11-25-one-ci-workflow-reports-whether-ci-passed.md
+# says why it works this way.
 name: ci
+
 on:
   pull_request:
-    branches: [main]
+    branches: [main, master]
   merge_group:
     types: [checks_requested]
-permissions: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      web: ${{ steps.paths.outputs.web }}
+      capabilities: ${{ steps.paths.outputs.capabilities }}
+      flux: ${{ steps.paths.outputs.flux }}
+      human-perspective: ${{ steps.paths.outputs.human-perspective }}
+      identity-server: ${{ steps.paths.outputs.identity-server }}
+      review-routing: ${{ steps.paths.outputs.review-routing }}
+    steps:
+      # A pull request's merge commit and its parents. A merge group's commit
+      # with all its history, since the main it was built on may be several
+      # commits back when other pull requests are queued ahead of it.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'merge_group' && '0' || '2' }}
+          persist-credentials: false
+
+      # What the pull request or merge group changes against its base, as
+      # paths: a merge group's changes include those of the pull requests
+      # queued ahead of it. A rename lists both its old and its new path.
+      - name: Decide what to run
+        id: paths
+        env:
+          BASE_SHA: ${{ github.event.merge_group.base_sha || 'HEAD^1' }}
+        run: |
+          set -euo pipefail
+          git diff --name-only --no-renames "$BASE_SHA" HEAD >"$RUNNER_TEMP/changed"
+          cat "$RUNNER_TEMP/changed"
+          run_if_changed() {
+            if grep -qE "$2|^\.github/workflows/ci\.yaml$" "$RUNNER_TEMP/changed"
+            then echo "$1=true"; else echo "$1=false"; fi >>"$GITHUB_OUTPUT"
+          }
+          run_if_changed web '^solutions/web/|(^|/)openapi\.yaml$|^\.github/workflows/web-(check|e2e|image)\.yaml$'
+          run_if_changed capabilities '^capabilities/|^\.github/workflows/capability-check\.yaml$'
+          run_if_changed flux '^platform/hybrid-runtime/deployment/manifests/|^\.github/workflows/flux-manifest\.yaml$'
+          run_if_changed human-perspective '^human-perspective/|^\.github/workflows/human-perspective-check\.yaml$'
+          run_if_changed identity-server '^platform/trust-and-access/identity/(src/|go\.mod$|go\.sum$|\.dockerignore$)|^\.github/workflows/identity-server-image\.yaml$'
+          run_if_changed review-routing '^\.github/review-routing/|^\.github/workflows/review-routing(-tests)?\.yaml$'
+          cat "$GITHUB_OUTPUT"
+
+
+  # Probe only: reports what the changes job decided.
   ci-passed:
+    if: always()
+    needs: [changes]
     runs-on: ubuntu-latest
     steps:
-      - run: echo "::notice title=ci::$GITHUB_EVENT_NAME $GITHUB_REF $GITHUB_SHA"
+      - env:
+          OUT: ${{ toJSON(needs.changes.outputs) }}
+          RESULT: ${{ needs.changes.result }}
+          BASE: ${{ github.event.merge_group.base_sha }}
+        run: |
+          echo "::notice title=changes::$GITHUB_EVENT_NAME result=$RESULT base=$BASE sha=$GITHUB_SHA $(jq -c . <<<"$OUT")"
+          [ "$RESULT" = success ]

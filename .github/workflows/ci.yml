@@ -1,8 +1,8 @@
 # Runs the CI of every component a pull request changes, and reports one check,
 # ci-passed, that fails unless every job that ran passed. The ruleset in
 # .github/rulesets/trunk.json requires ci-passed on main, on each pull request
-# and again on its merge group, the commit the merge queue builds from main and
-# the pull requests queued ahead of it.
+# and again on its merge group: the commit the merge queue builds from the pull
+# request on top of main and the pull requests queued ahead of it.
 #
 # Why one workflow: a required check whose workflow a paths filter skipped never
 # reports, and GitHub blocks the merge waiting for it. So the component
@@ -48,24 +48,21 @@ jobs:
       identity-server: ${{ steps.paths.outputs.identity-server }}
       review-routing: ${{ steps.paths.outputs.review-routing }}
     steps:
-      # A pull request's merge commit and its parents. A merge group's commit
-      # with all its history, since the main it was built on may be several
-      # commits back when other pull requests are queued ahead of it.
+      # The pull request's merge commit, or the merge group's, and its parents.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ github.event_name == 'merge_group' && '0' || '2' }}
+          fetch-depth: 2
           persist-credentials: false
 
-      # What the pull request or merge group changes against its base, as
-      # paths: a merge group's changes include those of the pull requests
-      # queued ahead of it. A rename lists both its old and its new path.
+      # What the pull request changes against its base, as paths. A rename
+      # lists both its old and its new path. A merge group's first parent is
+      # the group queued ahead of it, or main, so a group runs the CI of its
+      # own pull request, on top of those ahead.
       - name: Decide what to run
         id: paths
-        env:
-          BASE_SHA: ${{ github.event.merge_group.base_sha || 'HEAD^1' }}
         run: |
           set -euo pipefail
-          git diff --name-only --no-renames "$BASE_SHA" HEAD >"$RUNNER_TEMP/changed"
+          git diff --name-only --no-renames HEAD^1 HEAD >"$RUNNER_TEMP/changed"
           cat "$RUNNER_TEMP/changed"
           run_if_changed() {
             if grep -qE "$2|^\.github/workflows/ci\.yaml$" "$RUNNER_TEMP/changed"

@@ -1,0 +1,87 @@
+# Probe only: posts or dismisses a pull request review as the job token or as
+# the probe App, to see what GitHub does with a bot's change request.
+name: probe-review
+run-name: "Probe: ${{ inputs.actor }} ${{ inputs.action }} on #${{ inputs.pr }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+      actor:
+        description: Who reviews
+        type: choice
+        options: [token-read, token-write, app]
+      action:
+        description: What to do
+        type: choice
+        options: [REQUEST_CHANGES, COMMENT, APPROVE, DISMISS]
+
+permissions: {}
+
+env:
+  PR: ${{ inputs.pr }}
+  ACTION: ${{ inputs.action }}
+  REPO: ${{ github.repository }}
+
+jobs:
+  token-read:
+    if: inputs.actor == 'token-read'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BOT: github-actions[bot]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/probe-review.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: bash .github/probe-review.sh
+
+  token-write:
+    if: inputs.actor == 'token-write'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BOT: github-actions[bot]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/probe-review.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: bash .github/probe-review.sh
+
+  app:
+    if: inputs.actor == 'app'
+    runs-on: ubuntu-latest
+    environment:
+      name: review-routing
+      deployment: false
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/probe-review.sh
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.APP_CLIENT_ID }}
+          private-key: ${{ secrets.APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BOT: ${{ steps.app.outputs.app-slug }}[bot]
+        run: bash .github/probe-review.sh
